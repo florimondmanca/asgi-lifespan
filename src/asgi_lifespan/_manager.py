@@ -15,6 +15,14 @@ def state_middleware(app: ASGIApp, state: typing.Dict[str, typing.Any]) -> ASGIA
     return app_with_state
 
 
+def _lifespan_failure(phase: str, message: Message) -> RuntimeError:
+    detail = message.get("message")
+    description = f"ASGI lifespan {phase} failed"
+    if detail:
+        description += f": {detail}"
+    return RuntimeError(description)
+
+
 class LifespanManager:
     def __init__(
         self,
@@ -33,6 +41,8 @@ class LifespanManager:
         self._receive_queue = self._concurrency_backend.create_queue(capacity=2)
         self._receive_called = False
         self._app_exception: typing.Optional[BaseException] = None
+        self._startup_failure: typing.Optional[RuntimeError] = None
+        self._shutdown_failure: typing.Optional[RuntimeError] = None
         self._exit_stack = AsyncExitStack()
 
     async def startup(self) -> None:
@@ -43,12 +53,16 @@ class LifespanManager:
         if self._app_exception:
             # Let the caller deal with the exception.
             raise self._app_exception
+        if self._startup_failure is not None:
+            raise self._startup_failure
 
     async def shutdown(self) -> None:
         await self._receive_queue.put({"type": "lifespan.shutdown"})
         await self._concurrency_backend.run_and_fail_after(
             self.shutdown_timeout, self._shutdown_complete.wait
         )
+        if self._shutdown_failure is not None and self._app_exception is None:
+            raise self._shutdown_failure
 
     async def receive(self) -> Message:
         self._receive_called = True
@@ -64,6 +78,12 @@ class LifespanManager:
         if message["type"] == "lifespan.startup.complete":
             self._startup_complete.set()
         elif message["type"] == "lifespan.shutdown.complete":
+            self._shutdown_complete.set()
+        elif message["type"] == "lifespan.startup.failed":
+            self._startup_failure = _lifespan_failure("startup", message)
+            self._startup_complete.set()
+        elif message["type"] == "lifespan.shutdown.failed":
+            self._shutdown_failure = _lifespan_failure("shutdown", message)
             self._shutdown_complete.set()
 
     async def run_app(self) -> None:
@@ -98,8 +118,12 @@ class LifespanManager:
         try:
             await self.startup()
             return self
-        except BaseException:
-            await self._exit_stack.aclose()
+        except BaseException as exc:
+            if exc is self._startup_failure:
+                # The app may still be running after reporting failure.
+                await self._exit_stack.__aexit__(type(exc), exc, exc.__traceback__)
+            else:
+                await self._exit_stack.aclose()
             raise
 
     async def __aexit__(
