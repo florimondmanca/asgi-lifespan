@@ -202,6 +202,7 @@ async with LifespanManager(app) as manager:
   - The application called `send()` before calling `receive()` for the first time.
   - The application raised an exception during startup before making its first call to `receive()`. For example, this may be because the application failed on a statement such as `assert scope["type"] == "http"`.
 - `TimeoutError`: if startup or shutdown timed out.
+- `RuntimeError`: if the application reports a startup or shutdown failure without raising its own exception. The error includes the application's message when one is provided.
 - `Exception`: any exception raised by the application (during startup, shutdown, or within the `async with` body) that does not indicate it does not support the lifespan protocol.
 
 ## License

@@ -132,6 +132,53 @@ async def test_lifespan_manager(
         ]
 
 
+@pytest.mark.usefixtures("concurrency")
+@pytest.mark.parametrize("phase", ["startup", "shutdown"])
+@pytest.mark.parametrize("message", ["database unavailable", None])
+async def test_lifespan_explicit_failure(
+    phase: str, message: typing.Optional[str]
+) -> None:
+    async def app(scope: Scope, receive: Receive, send: Send) -> None:
+        await receive()
+        if phase == "shutdown":
+            await send({"type": "lifespan.startup.complete"})
+            await receive()
+        event = {"type": f"lifespan.{phase}.failed"}
+        if message is not None:
+            event["message"] = message
+        await send(event)
+
+    expected = f"ASGI lifespan {phase} failed"
+    if message:
+        expected += f": {message}"
+    with pytest.raises(RuntimeError, match=expected):
+        async with LifespanManager(app, startup_timeout=0.01, shutdown_timeout=0.01):
+            assert phase == "shutdown"
+
+
+@pytest.mark.usefixtures("concurrency")
+async def test_lifespan_startup_failure_cancels_the_application() -> None:
+    backend = detect_concurrency_backend()
+    app_exited = False
+
+    async def app(scope: Scope, receive: Receive, send: Send) -> None:
+        nonlocal app_exited
+        await receive()
+        await send({"type": "lifespan.startup.failed"})
+        try:
+            await concurrency.sleep(backend, 60)
+        finally:
+            app_exited = True
+
+    async def run() -> None:
+        with pytest.raises(RuntimeError, match="ASGI lifespan startup failed"):
+            async with LifespanManager(app):
+                pytest.fail("startup failure must prevent entering the context")
+
+    await backend.run_and_fail_after(0.5, run)
+    assert app_exited
+
+
 async def slow_startup(
     scope: dict, receive: typing.Callable, send: typing.Callable
 ) -> None:
